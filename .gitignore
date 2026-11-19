@@ -1,0 +1,9 @@
+node_modules/
+data/
+.env
+*.log
+dist/
+prisma/*.db
+prisma/*.db-journal
+.screenshots/
+.trae-html-share-packages/

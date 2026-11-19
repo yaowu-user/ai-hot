@@ -1,0 +1,90 @@
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model Keyword {
+  id        String   @id
+  word      String
+  domain    String   @default("未分类")
+  notify    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+model Item {
+  id          String   @id
+  source      String
+  sourceName  String
+  lang        String
+  title       String
+  url         String
+  summary     String   @default("")
+  fingerprint String   @default("")
+  refs        String   @default("[]")
+  publishedAt DateTime
+  fetchedAt   DateTime @default(now())
+
+  @@index([fetchedAt])
+  @@index([publishedAt])
+  @@index([source])
+}
+
+model Signal {
+  id        String   @id
+  keywordId String
+  keyword   String
+  domain    String
+  itemId    String
+  title     String
+  url       String
+  source    String
+  lang      String
+  score     Int      @default(60)
+  aiChecked Boolean  @default(false)
+  notify    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([keywordId])
+  @@index([itemId])
+}
+
+model Hotspot {
+  id        String   @id
+  domain    String
+  itemId    String
+  title     String
+  url       String
+  source    String
+  lang      String
+  summary   String   @default("")
+  tags      String   @default("[]")
+  score     Int      @default(0)
+  credibility Int    @default(0)
+  sources     Int    @default(1)
+  aiChecked   Boolean @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([domain])
+}
+
+model Run {
+  id     Int      @id @default(autoincrement())
+  type   String
+  at     DateTime @default(now())
+  report String
+
+  @@index([at])
+}
+
+model Setting {
+  key   String @id
+  value String
+}

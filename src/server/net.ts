@@ -1,0 +1,257 @@
+/**
+ * 礼貌抓取层：所有对外请求统一走这里。
+ * - 同 host 串行 + 最小间隔（API 150ms / RSS 1000ms / HTML 1200ms，可被 robots 的 Crawl-delay 抬高）
+ * - 全局并发上限、超时、429/5xx 指数退避
+ * - HTML 抓取前检查 robots.txt（RFC 9309 子集：最长匹配优先、平局允许、4xx 允许、5xx 全禁、缓存 24h）
+ */
+
+const UA = 'HotPulseBot/2.1 (+https://github.com/hotpulse; contact: local)';
+
+const MAX_CONCURRENCY = 4;
+const TIMEOUT_MS = 12000;
+const MIN_INTERVAL = { api: 150, feed: 1000, html: 1200 } as const;
+const ROBOTS_TTL = 24 * 3600 * 1000;
+
+export type FetchKind = 'api' | 'feed' | 'html';
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/* ── 并发控制 ─────────────────────────── */
+let active = 0;
+const waiters: Array<() => void> = [];
+
+async function acquire(): Promise<void> {
+  if (active < MAX_CONCURRENCY) {
+    active += 1;
+    return;
+  }
+  await new Promise<void>((resolve) => waiters.push(resolve));
+}
+
+function release(): void {
+  const next = waiters.shift();
+  // 直接把名额交给等待者，避免与新的调用者竞争
+  if (next) next();
+  else active -= 1;
+}
+
+/* ── 单 host 限频 ─────────────────────── */
+const hostChain = new Map<string, Promise<void>>();
+const hostState = new Map<string, { at: number; interval: number }>();
+
+function gate(host: string, interval: number): Promise<void> {
+  const prev = hostChain.get(host) ?? Promise.resolve();
+  const run = prev.then(async () => {
+    const state = hostState.get(host) ?? { at: 0, interval };
+    state.interval = Math.max(state.interval, interval);
+    const wait = state.at + state.interval * (1 + Math.random() * 0.35) - Date.now();
+    if (wait > 0) await sleep(wait);
+    state.at = Date.now();
+    hostState.set(host, state);
+  });
+  hostChain.set(host, run.catch(() => undefined));
+  return run;
+}
+
+/* ── robots.txt ───────────────────────── */
+interface RobotsRule {
+  allow: boolean;
+  path: string;
+}
+
+interface RobotsRules {
+  disallowAll: boolean;
+  rules: RobotsRule[];
+  crawlDelayMs: number;
+}
+
+const ALLOW_ALL: RobotsRules = { disallowAll: false, rules: [], crawlDelayMs: 0 };
+const DISALLOW_ALL: RobotsRules = { disallowAll: true, rules: [], crawlDelayMs: 0 };
+const robotsCache = new Map<string, { at: number; rules: RobotsRules }>();
+
+function pathMatches(pattern: string, path: string): boolean {
+  if (!pattern) return false;
+  const anchored = pattern.endsWith('$');
+  const body = anchored ? pattern.slice(0, -1) : pattern;
+  const regexBody = body
+    .split('*')
+    .map((seg) => seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.*');
+  return new RegExp(`^${regexBody}${anchored ? '$' : ''}`).test(path);
+}
+
+function selectGroup(text: string, botToken: string): RobotsRules {
+  interface Group {
+    agents: string[];
+    rules: RobotsRule[];
+    crawlDelayMs: number;
+  }
+  const groups: Group[] = [];
+  let current: Group = { agents: [], rules: [], crawlDelayMs: 0 };
+
+  const flush = () => {
+    if (current.agents.length) groups.push(current);
+    current = { agents: [], rules: [], crawlDelayMs: 0 };
+  };
+
+  for (const rawLine of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const line = rawLine.split('#')[0].trim();
+    if (!line) continue;
+    const idx = line.indexOf(':');
+    if (idx === -1) continue;
+    const key = line.slice(0, idx).trim().toLowerCase();
+    const value = line.slice(idx + 1).trim();
+
+    if (key === 'user-agent') {
+      if (current.rules.length || current.crawlDelayMs) flush();
+      current.agents.push(value.toLowerCase());
+    } else if (key === 'disallow' || key === 'allow') {
+      if (current.agents.length) current.rules.push({ allow: key === 'allow', path: value });
+    } else if (key === 'crawl-delay') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) current.crawlDelayMs = Math.round(n * 1000);
+    }
+  }
+  flush();
+
+  const specific = groups.find((g) => g.agents.some((a) => a !== '*' && botToken.includes(a)));
+  const wildcard = groups.find((g) => g.agents.includes('*'));
+  const chosen = specific ?? wildcard;
+  if (!chosen) return ALLOW_ALL;
+
+  return {
+    disallowAll: false,
+    rules: chosen.rules.filter((r) => r.path),
+    crawlDelayMs: chosen.crawlDelayMs
+  };
+}
+
+function allowedBy(rules: RobotsRules, path: string): boolean {
+  let best: RobotsRule | null = null;
+  for (const rule of rules.rules) {
+    if (!pathMatches(rule.path, path)) continue;
+    if (!best || rule.path.length > best.path.length || (rule.path.length === best.path.length && rule.allow)) {
+      best = rule;
+    }
+  }
+  return best ? best.allow : true;
+}
+
+async function send(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number
+): Promise<{ status: number; text: string; url: string; contentType: string }> {
+  const res = await fetch(url, {
+    headers: { 'User-Agent': UA, ...headers },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  const contentType = res.headers.get('content-type') || '';
+  const buf = await res.arrayBuffer();
+  return { status: res.status, text: decode(buf, contentType), url: res.url || url, contentType };
+}
+
+function decode(buf: ArrayBuffer, contentType: string): string {
+  const match = /charset=([^;]+)/i.exec(contentType);
+  const charset = (match?.[1] || 'utf-8').trim().replace(/["']/g, '').toLowerCase();
+  try {
+    return new TextDecoder(charset).decode(buf);
+  } catch {
+    return new TextDecoder('utf-8').decode(buf);
+  }
+}
+
+async function getRobots(origin: string): Promise<RobotsRules> {
+  const cached = robotsCache.get(origin);
+  if (cached && Date.now() - cached.at < ROBOTS_TTL) return cached.rules;
+
+  let rules: RobotsRules;
+  try {
+    await gate(new URL(origin).hostname, MIN_INTERVAL.feed);
+    await acquire();
+    try {
+      const res = await send(`${origin}/robots.txt`, {}, 8000);
+      if (res.status >= 500) rules = DISALLOW_ALL;
+      else if (res.status >= 400) rules = ALLOW_ALL;
+      else rules = selectGroup(res.text, 'hotpulsebot');
+    } finally {
+      release();
+    }
+  } catch {
+    rules = DISALLOW_ALL;
+  }
+  robotsCache.set(origin, { at: Date.now(), rules });
+  return rules;
+}
+
+/* ── 对外接口 ─────────────────────────── */
+export interface FetchOptions {
+  kind?: FetchKind;
+  headers?: Record<string, string>;
+  timeoutMs?: number;
+  retries?: number;
+}
+
+export interface FetchResult {
+  status: number;
+  text: string;
+  url: string;
+  contentType: string;
+}
+
+export async function politeFetch(url: string, options: FetchOptions = {}): Promise<FetchResult> {
+  const kind = options.kind ?? 'feed';
+  const retries = options.retries ?? 2;
+  const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
+  const target = new URL(url);
+
+  let robots: RobotsRules | null = null;
+  if (kind === 'html') {
+    robots = await getRobots(target.origin);
+    if (robots.disallowAll) throw new Error(`robots.txt 不可用，跳过 ${target.hostname}`);
+    if (!allowedBy(robots, target.pathname + target.search)) {
+      throw new Error(`robots.txt 禁止抓取 ${target.pathname}`);
+    }
+  }
+
+  const interval = Math.max(MIN_INTERVAL[kind], robots?.crawlDelayMs ?? 0);
+  let lastErr: Error | null = null;
+
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    await gate(target.hostname, interval);
+    await acquire();
+    let result: FetchResult | null = null;
+    try {
+      result = await send(url, { Accept: '*/*', ...options.headers }, timeoutMs);
+    } catch (e) {
+      lastErr = e instanceof Error ? e : new Error(String(e));
+    } finally {
+      release();
+    }
+
+    if (result) {
+      if ((result.status === 429 || result.status >= 500) && attempt < retries) {
+        await sleep(800 * 2 ** attempt + Math.random() * 300);
+        continue;
+      }
+      return result;
+    }
+    if (attempt < retries) await sleep(800 * 2 ** attempt + Math.random() * 300);
+  }
+
+  throw lastErr ?? new Error(`请求失败：${url}`);
+}
+
+export async function politeFetchText(url: string, options: FetchOptions = {}): Promise<string> {
+  const res = await politeFetch(url, options);
+  if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
+  return res.text;
+}
+
+export async function politeFetchJSON<T>(url: string, options: FetchOptions = {}): Promise<T> {
+  const text = await politeFetchText(url, { kind: 'api', ...options });
+  return JSON.parse(text) as T;
+}
