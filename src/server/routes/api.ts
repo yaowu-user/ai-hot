@@ -67,6 +67,33 @@ api.post('/keywords', async (req, res) => {
   res.json({ ok: true, keyword, backfill });
 });
 
+// 修改关键词分类 / 是否邮件通知
+api.patch('/keywords/:id', async (req, res) => {
+  const body = (req.body || {}) as { domain?: unknown; notify?: unknown };
+  const patch: { domain?: string; notify?: boolean } = {};
+
+  if (body.domain !== undefined) {
+    const domain = String(body.domain || '').trim();
+    if (!domain) {
+      res.status(400).json({ error: '分类不能为空' });
+      return;
+    }
+    if (domain.length > 20) {
+      res.status(400).json({ error: '分类名最长 20 个字符' });
+      return;
+    }
+    patch.domain = domain;
+  }
+  if (body.notify !== undefined) patch.notify = Boolean(body.notify);
+
+  const keyword = await store.updateKeyword(req.params.id, patch);
+  if (!keyword) {
+    res.status(404).json({ error: '关键词不存在' });
+    return;
+  }
+  res.json({ ok: true, keyword });
+});
+
 api.delete('/keywords/:id', async (req, res) => {
   const removed = await store.deleteKeyword(req.params.id);
   res.json({ ok: removed });

@@ -27,6 +27,12 @@ model Item {
   summary     String   @default("")
   fingerprint String   @default("")
   refs        String   @default("[]")
+  metrics     String   @default("{}")
+  /** 抓取到的文章正文节选，用于列表折叠展示 */
+  content     String   @default("")
+  /** 全文摘要：AI 生成，或 AI 不可用时取正文开头 */
+  digest      String   @default("")
+  digestAi    Boolean  @default(false)
   publishedAt DateTime
   fetchedAt   DateTime @default(now())
 
@@ -46,8 +52,12 @@ model Signal {
   source    String
   lang      String
   score     Int      @default(60)
+  credibility Int    @default(0)
+  aiReason  String   @default("")
   aiChecked Boolean  @default(false)
   notify    Boolean  @default(true)
+  status    String   @default("verified")
+  reason    String   @default("")
   createdAt DateTime @default(now())
 
   @@index([createdAt])
@@ -68,7 +78,10 @@ model Hotspot {
   score     Int      @default(0)
   credibility Int    @default(0)
   sources     Int    @default(1)
+  aiReason    String @default("")
   aiChecked   Boolean @default(false)
+  status      String   @default("verified")
+  reason      String   @default("")
   createdAt DateTime @default(now())
 
   @@index([createdAt])

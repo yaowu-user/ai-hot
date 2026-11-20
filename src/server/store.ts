@@ -4,17 +4,23 @@ import type {
   EmailSettings,
   Hotspot,
   Item,
+  ItemMetrics,
   Keyword,
   RunReport,
   Settings,
   Signal,
   SourceRef
 } from '../shared/types.js';
+import { displayTrust, trustedPublishers } from './quality.js';
 
 // 各类数据保留上限，避免 SQLite 无限膨胀
 export const LIMITS = { items: 1200, signals: 400, hotspots: 500, runs: 60 };
 
 const SETTINGS_KEY = 'app';
+
+function normalizeStatus(value: string): 'verified' | 'pending' {
+  return value === 'pending' ? 'pending' : 'verified';
+}
 
 const DEFAULT_SETTINGS: Settings = {
   domains: ['AI 编程', '大模型', 'AI 工具'],
@@ -95,6 +101,37 @@ export async function createKeyword(keyword: Keyword): Promise<Keyword> {
   return { ...row, createdAt: row.createdAt.toISOString() };
 }
 
+export async function updateKeyword(
+  id: string,
+  patch: { domain?: string; notify?: boolean }
+): Promise<Keyword | null> {
+  const data: { domain?: string; notify?: boolean } = {};
+  if (typeof patch.domain === 'string') data.domain = patch.domain;
+  if (typeof patch.notify === 'boolean') data.notify = patch.notify;
+
+  try {
+    const existing = await prisma.keyword.findUnique({ where: { id } });
+    if (!existing) return null;
+
+    const row = Object.keys(data).length
+      ? await prisma.keyword.update({ where: { id }, data })
+      : existing;
+
+    // 改分类时，已生成的信号与关键词热点同步迁移，避免历史内容留在旧分类下
+    if (patch.domain && patch.domain !== existing.domain) {
+      await prisma.signal.updateMany({ where: { keywordId: id }, data: { domain: patch.domain } });
+      await prisma.hotspot.updateMany({
+        where: { tags: { contains: JSON.stringify(existing.word) } },
+        data: { domain: patch.domain }
+      });
+    }
+
+    return { ...row, createdAt: row.createdAt.toISOString() };
+  } catch {
+    return null;
+  }
+}
+
 export async function deleteKeyword(id: string): Promise<boolean> {
   const result = await prisma.keyword.deleteMany({ where: { id } });
   return result.count > 0;
@@ -111,9 +148,25 @@ function toItemData(item: Item) {
   return {
     ...item,
     refs: JSON.stringify(item.refs || []),
+    metrics: JSON.stringify(item.metrics || {}),
     publishedAt: new Date(item.publishedAt),
     fetchedAt: new Date(item.fetchedAt)
   };
+}
+
+function parseMetrics(raw: string): ItemMetrics {
+  try {
+    const parsed = JSON.parse(raw || '{}') as Record<string, unknown>;
+    const out: ItemMetrics = {};
+    for (const key of ['points', 'comments', 'stars', 'forks'] as const) {
+      const n = Number(parsed[key]);
+      if (Number.isFinite(n) && n >= 0) out[key] = Math.round(n);
+    }
+    if (typeof parsed.language === 'string' && parsed.language) out.language = parsed.language;
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 function parseRefs(raw: string): SourceRef[] {
@@ -136,8 +189,33 @@ function mapItem(row: ItemRow): Item {
   return {
     ...row,
     refs: parseRefs(row.refs),
+    metrics: parseMetrics(row.metrics),
     publishedAt: row.publishedAt.toISOString(),
     fetchedAt: row.fetchedAt.toISOString()
+  };
+}
+
+export async function itemsById(ids: string[]): Promise<Map<string, Item>> {
+  const unique = Array.from(new Set(ids));
+  if (!unique.length) return new Map();
+  const rows = await prisma.item.findMany({ where: { id: { in: unique } } });
+  return new Map(rows.map((r) => [r.id, mapItem(r)]));
+}
+
+/** 列表展示所需的关联信息：时间、原文摘要、多源、可信度、互动数据 */
+function extrasOf(item?: Item) {
+  if (!item) return {};
+  return {
+    publishedAt: item.publishedAt,
+    fetchedAt: item.fetchedAt,
+    originalSummary: item.summary,
+    content: item.content,
+    digest: item.digest,
+    digestAi: item.digestAi,
+    refs: item.refs,
+    trust: displayTrust(item),
+    publishers: trustedPublishers(item),
+    metrics: item.metrics
   };
 }
 
@@ -148,6 +226,38 @@ export async function insertItems(items: Item[]): Promise<void> {
     await prisma.item.createMany({ data: batch });
   }
   await trimItems();
+}
+
+/** 已入库条目的互动数据会变化（HN 点数、GitHub stars），每轮采集刷新一次 */
+export async function refreshItemMetrics(items: Item[]): Promise<void> {
+  const targets = items.filter((it) => Object.keys(it.metrics || {}).length);
+  if (!targets.length) return;
+  for (let i = 0; i < targets.length; i += 40) {
+    const batch = targets.slice(i, i + 40);
+    await prisma.$transaction(
+      batch.map((it) =>
+        prisma.item.update({ where: { id: it.id }, data: { metrics: JSON.stringify(it.metrics) } })
+      )
+    );
+  }
+}
+
+/** 保存正文节选与全文摘要 */
+export async function setItemEnrichment(
+  entries: Array<Pick<Item, 'id' | 'content' | 'digest' | 'digestAi'>>
+): Promise<void> {
+  if (!entries.length) return;
+  for (let i = 0; i < entries.length; i += 40) {
+    const batch = entries.slice(i, i + 40);
+    await prisma.$transaction(
+      batch.map((it) =>
+        prisma.item.update({
+          where: { id: it.id },
+          data: { content: it.content, digest: it.digest, digestAi: it.digestAi }
+        })
+      )
+    );
+  }
 }
 
 async function trimTable(
@@ -179,31 +289,78 @@ export async function recentItems(limit: number): Promise<Item[]> {
   return rows.map(mapItem);
 }
 
-/** 热点候选：最近 24 小時内发布的内容（不足时按发布时间倒序补齐） */
-export async function hotspotCandidates(limit: number): Promise<Item[]> {
-  const cutoff = new Date(Date.now() - 24 * 3600 * 1000);
-  const rows = await prisma.item.findMany({
-    where: { publishedAt: { gt: cutoff } },
-    orderBy: { publishedAt: 'desc' },
-    take: limit
+/**
+ * 热点候选：最近 72 小时内发布的内容。
+ * 先按来源各取 perSource 条再合并，避免高频媒体（如中国新闻网）占满候选池，
+ * 把新接入的社区来源（掘金、Product Hunt）挤出去。
+ */
+export async function hotspotCandidates(limit: number, perSource = 15): Promise<Item[]> {
+  const cutoff = new Date(Date.now() - 72 * 3600 * 1000);
+  const groups = await prisma.item.groupBy({
+    by: ['source'],
+    where: { publishedAt: { gt: cutoff } }
   });
-  return rows.map(mapItem);
+  const lists = await Promise.all(
+    groups.map(({ source }) =>
+      prisma.item.findMany({
+        where: { source, publishedAt: { gt: cutoff } },
+        orderBy: { publishedAt: 'desc' },
+        take: perSource
+      })
+    )
+  );
+  return lists
+    .flat()
+    .sort((a, b) => b.publishedAt.getTime() - a.publishedAt.getTime())
+    .slice(0, limit)
+    .map(mapItem);
 }
 
 /* ── 信号 ─────────────────────────────── */
-export async function signalKeysForKeyword(keywordId: string, itemIds: string[]): Promise<Set<string>> {
-  if (!itemIds.length) return new Set();
+/** 关键词下每个已入库条目的核验状态（verified / pending） */
+export async function signalStatesForKeyword(
+  keywordId: string,
+  itemIds: string[]
+): Promise<Map<string, string>> {
+  if (!itemIds.length) return new Map();
   const rows = await prisma.signal.findMany({
     where: { keywordId, itemId: { in: itemIds } },
-    select: { itemId: true }
+    orderBy: { createdAt: 'desc' },
+    select: { itemId: true, status: true }
   });
-  return new Set(rows.map((r) => r.itemId));
+  const map = new Map<string, string>();
+  for (const row of rows) if (!map.has(row.itemId)) map.set(row.itemId, row.status);
+  return map;
+}
+
+/** 待确认条目升级为已验证前，先删掉旧的 pending 记录 */
+export async function deletePendingSignal(keywordId: string, itemId: string): Promise<void> {
+  await prisma.signal.deleteMany({ where: { keywordId, itemId, status: 'pending' } });
 }
 
 export async function insertSignals(signals: Signal[]): Promise<void> {
   if (!signals.length) return;
   for (let i = 0; i < signals.length; i += 80) {
-    const batch = signals.slice(i, i + 80).map((s) => ({ ...s, createdAt: new Date(s.createdAt) }));
+    // 只取表字段：内存里的 Signal 还挂着 FeedExtras（原文、时间、来源等），不能直接写库
+    const batch = signals.slice(i, i + 80).map((s) => ({
+      id: s.id,
+      keywordId: s.keywordId,
+      keyword: s.keyword,
+      domain: s.domain,
+      itemId: s.itemId,
+      title: s.title,
+      url: s.url,
+      source: s.source,
+      lang: s.lang,
+      score: s.score,
+      credibility: s.credibility,
+      aiReason: s.aiReason,
+      aiChecked: s.aiChecked,
+      notify: s.notify,
+      status: s.status,
+      reason: s.reason,
+      createdAt: new Date(s.createdAt)
+    }));
     await prisma.signal.createMany({ data: batch });
   }
   await trimTable(
@@ -222,7 +379,13 @@ export async function insertSignals(signals: Signal[]): Promise<void> {
 
 export async function recentSignals(limit: number): Promise<Signal[]> {
   const rows = await prisma.signal.findMany({ orderBy: { createdAt: 'desc' }, take: limit });
-  return rows.map((s) => ({ ...s, createdAt: s.createdAt.toISOString() }));
+  const items = await itemsById(rows.map((s) => s.itemId));
+  return rows.map((s) => ({
+    ...s,
+    ...extrasOf(items.get(s.itemId)),
+    status: normalizeStatus(s.status),
+    createdAt: s.createdAt.toISOString()
+  }));
 }
 
 export async function countSignals(): Promise<number> {
@@ -230,17 +393,41 @@ export async function countSignals(): Promise<number> {
 }
 
 /* ── 热点 ─────────────────────────────── */
-export async function hotspotItemIds(domain: string): Promise<Set<string>> {
-  const rows = await prisma.hotspot.findMany({ where: { domain }, select: { itemId: true } });
-  return new Set(rows.map((r) => r.itemId));
+/** 全局热点状态：同一个 itemId 只关心是否已经验证过 */
+export async function hotspotStates(): Promise<Map<string, string>> {
+  const rows = await prisma.hotspot.findMany({
+    orderBy: { createdAt: 'desc' },
+    select: { itemId: true, status: true }
+  });
+  const map = new Map<string, string>();
+  for (const row of rows) if (!map.has(row.itemId)) map.set(row.itemId, row.status);
+  return map;
+}
+
+export async function deletePendingHotspot(itemId: string): Promise<void> {
+  await prisma.hotspot.deleteMany({ where: { itemId, status: 'pending' } });
 }
 
 export async function insertHotspots(list: Hotspot[]): Promise<void> {
   if (!list.length) return;
   for (let i = 0; i < list.length; i += 80) {
     const batch = list.slice(i, i + 80).map((h) => ({
-      ...h,
+      id: h.id,
+      domain: h.domain,
+      itemId: h.itemId,
+      title: h.title,
+      url: h.url,
+      source: h.source,
+      lang: h.lang,
+      summary: h.summary,
       tags: JSON.stringify(h.tags),
+      score: h.score,
+      credibility: h.credibility,
+      sources: h.sources,
+      aiReason: h.aiReason,
+      aiChecked: h.aiChecked,
+      status: h.status,
+      reason: h.reason,
       createdAt: new Date(h.createdAt)
     }));
     await prisma.hotspot.createMany({ data: batch });
@@ -261,6 +448,7 @@ export async function insertHotspots(list: Hotspot[]): Promise<void> {
 
 export async function recentHotspots(limit: number): Promise<Hotspot[]> {
   const rows = await prisma.hotspot.findMany({ orderBy: { createdAt: 'desc' }, take: limit });
+  const items = await itemsById(rows.map((h) => h.itemId));
   return rows.map((h: HotspotRow) => {
     let tags: string[];
     try {
@@ -269,7 +457,13 @@ export async function recentHotspots(limit: number): Promise<Hotspot[]> {
     } catch {
       tags = [];
     }
-    return { ...h, tags, createdAt: h.createdAt.toISOString() };
+    return {
+      ...h,
+      ...extrasOf(items.get(h.itemId)),
+      tags,
+      status: normalizeStatus(h.status),
+      createdAt: h.createdAt.toISOString()
+    };
   });
 }
 

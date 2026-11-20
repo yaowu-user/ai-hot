@@ -20,9 +20,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
-function json(body: unknown): RequestInit {
+function json(body: unknown, method = 'POST'): RequestInit {
   return {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   };
@@ -32,9 +32,16 @@ export const api = {
   state: () => request<StateResponse>('/api/state'),
 
   addKeyword: (payload: { word: string; domain: string; notify: boolean }) =>
-    request<{ ok: boolean; keyword: Keyword; backfill: { matched: number; scanned: number } }>(
-      '/api/keywords',
-      json(payload)
+    request<{
+      ok: boolean;
+      keyword: Keyword;
+      backfill: { matched: number; scanned: number; hotspots: number };
+    }>('/api/keywords', json(payload)),
+
+  updateKeyword: (id: string, payload: { domain?: string; notify?: boolean }) =>
+    request<{ ok: boolean; keyword: Keyword }>(
+      `/api/keywords/${encodeURIComponent(id)}`,
+      json(payload, 'PATCH')
     ),
 
   removeKeyword: (id: string) =>

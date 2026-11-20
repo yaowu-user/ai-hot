@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { Radar as RadarIcon } from 'lucide-react';
 import type { Signal } from '../../shared/types';
 
 interface Blip {
@@ -15,6 +16,7 @@ interface RadarProps {
 }
 
 const TAU = Math.PI * 2;
+const ACCENT = '74,222,128';
 
 function hashAngle(text: string): number {
   let h = 0;
@@ -77,7 +79,7 @@ export function Radar({ pulse, scanning, meta }: RadarProps) {
     };
 
     const drawGrid = (cx: number, cy: number, R: number, t: number) => {
-      ctx.strokeStyle = 'rgba(124,255,178,0.13)';
+      ctx.strokeStyle = `rgba(${ACCENT},0.12)`;
       ctx.lineWidth = 1;
       for (let i = 1; i <= 4; i += 1) {
         ctx.beginPath();
@@ -85,7 +87,7 @@ export function Radar({ pulse, scanning, meta }: RadarProps) {
         ctx.stroke();
       }
 
-      ctx.strokeStyle = 'rgba(124,255,178,0.08)';
+      ctx.strokeStyle = `rgba(${ACCENT},0.07)`;
       ctx.beginPath();
       ctx.moveTo(cx - R, cy);
       ctx.lineTo(cx + R, cy);
@@ -93,7 +95,7 @@ export function Radar({ pulse, scanning, meta }: RadarProps) {
       ctx.lineTo(cx, cy + R);
       ctx.stroke();
 
-      ctx.strokeStyle = 'rgba(124,255,178,0.2)';
+      ctx.strokeStyle = `rgba(${ACCENT},0.2)`;
       for (let i = 0; i < 60; i += 1) {
         const a = (i / 60) * TAU;
         const len = i % 5 === 0 ? 6 : 3;
@@ -103,7 +105,7 @@ export function Radar({ pulse, scanning, meta }: RadarProps) {
         ctx.stroke();
       }
 
-      ctx.strokeStyle = 'rgba(124,255,178,0.35)';
+      ctx.strokeStyle = `rgba(${ACCENT},0.35)`;
       ctx.beginPath();
       ctx.moveTo(cx - 5, cy);
       ctx.lineTo(cx + 5, cy);
@@ -111,7 +113,7 @@ export function Radar({ pulse, scanning, meta }: RadarProps) {
       ctx.lineTo(cx, cy + 5);
       ctx.stroke();
 
-      ctx.fillStyle = 'rgba(124,255,178,0.16)';
+      ctx.fillStyle = `rgba(${ACCENT},0.17)`;
       for (const p of ambient) {
         const a = p.angle + t * 0.05;
         const x = cx + Math.cos(a) * R * p.radius;
@@ -128,19 +130,19 @@ export function Radar({ pulse, scanning, meta }: RadarProps) {
       for (let i = 0; i < segs; i += 1) {
         const a0 = sweep - (i + 1) * (trail / segs);
         const a1 = sweep - i * (trail / segs);
-        const alpha = (1 - i / segs) * 0.2;
+        const alpha = (1 - i / segs) * 0.18;
         ctx.beginPath();
         ctx.moveTo(cx, cy);
         ctx.arc(cx, cy, R, a0, a1);
         ctx.closePath();
-        ctx.fillStyle = `rgba(124,255,178,${alpha})`;
+        ctx.fillStyle = `rgba(${ACCENT},${alpha})`;
         ctx.fill();
       }
 
       ctx.beginPath();
       ctx.moveTo(cx, cy);
       ctx.lineTo(cx + Math.cos(sweep) * R, cy + Math.sin(sweep) * R);
-      ctx.strokeStyle = 'rgba(160,255,198,0.75)';
+      ctx.strokeStyle = 'rgba(167,255,196,0.8)';
       ctx.lineWidth = 1.4;
       ctx.stroke();
     };
@@ -157,21 +159,21 @@ export function Radar({ pulse, scanning, meta }: RadarProps) {
 
         const glowR = 5 + (1 - b.life) * 14;
         const grad = ctx.createRadialGradient(x, y, 0, x, y, glowR);
-        grad.addColorStop(0, `rgba(124,255,178,${0.35 * alpha})`);
-        grad.addColorStop(1, 'rgba(124,255,178,0)');
+        grad.addColorStop(0, `rgba(${ACCENT},${0.35 * alpha})`);
+        grad.addColorStop(1, `rgba(${ACCENT},0)`);
         ctx.fillStyle = grad;
         ctx.beginPath();
         ctx.arc(x, y, glowR, 0, TAU);
         ctx.fill();
 
-        ctx.fillStyle = `rgba(180,255,214,${0.55 + 0.45 * alpha})`;
+        ctx.fillStyle = `rgba(190,255,214,${0.55 + 0.45 * alpha})`;
         ctx.beginPath();
         ctx.arc(x, y, 2.3 + Math.sin(t * 2.2 + b.phase) * 0.4, 0, TAU);
         ctx.fill();
 
         if (b.life > 0.82) {
           const k = 1 - (b.life - 0.82) / 0.18;
-          ctx.strokeStyle = `rgba(255,179,71,${0.5 * (1 - k)})`;
+          ctx.strokeStyle = `rgba(251,191,36,${0.5 * (1 - k)})`;
           ctx.lineWidth = 1.2;
           ctx.beginPath();
           ctx.arc(x, y, 4 + k * 22, 0, TAU);
@@ -223,30 +225,43 @@ export function Radar({ pulse, scanning, meta }: RadarProps) {
   }, []);
 
   return (
-    <section className="panel radar-panel">
-      <div className="panel-head">
-        <h2>信号雷达</h2>
-        <span className="hint">{meta}</span>
+    <section className="relative shrink-0 overflow-hidden rounded-2xl border border-line/80 bg-panel/50 p-4">
+      <div className="mb-3.5 flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <RadarIcon size={13} className="text-accent" strokeWidth={1.8} />
+          <h2 className="font-mono text-[10px] font-semibold tracking-[0.22em] text-ink">SIGNAL RADAR</h2>
+        </div>
+        <span className="rounded-full border border-line/80 bg-abyss/70 px-2 py-0.5 font-mono text-[9px] tracking-[0.16em] text-dim">
+          {meta}
+        </span>
       </div>
-      <div className="radar-wrap">
-        <canvas ref={canvasRef} />
-        <div className="radar-hud hud-tl">RNG · 50</div>
-        <div className="radar-hud hud-br">MODE AUTO</div>
+
+      <div className="relative aspect-square overflow-hidden rounded-xl border border-line/60 bg-[radial-gradient(circle_at_center,rgba(74,222,128,0.08),rgba(3,7,5,0.96)_68%)]">
+        <canvas ref={canvasRef} className="block h-full w-full" />
+        <span className="pointer-events-none absolute left-2.5 top-2 font-mono text-[9px] tracking-[0.16em] text-dim">
+          RNG · 50
+        </span>
+        <span className="pointer-events-none absolute bottom-2 right-2.5 font-mono text-[9px] tracking-[0.16em] text-dim">
+          MODE AUTO
+        </span>
+        <span className="pointer-events-none absolute inset-x-6 top-0 h-px bg-gradient-to-r from-transparent via-accent/30 to-transparent" />
       </div>
-      <div className="radar-legend">
-        <span>
-          <i className="lg live" />
+
+      <div className="mt-3.5 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] text-dim">
+        <span className="inline-flex items-center gap-1.5">
+          <i className="h-1.5 w-1.5 rounded-full bg-accent shadow-[0_0_8px_rgba(74,222,128,0.9)]" />
           实时命中
         </span>
-        <span>
-          <i className="lg warm" />
+        <span className="inline-flex items-center gap-1.5">
+          <i className="h-1.5 w-1.5 rounded-full bg-warn" />
           候选中
         </span>
-        <span>
-          <i className="lg idle" />
+        <span className="inline-flex items-center gap-1.5">
+          <i className="h-1.5 w-1.5 rounded-full bg-dim" />
           无目标
         </span>
       </div>
     </section>
   );
 }
+

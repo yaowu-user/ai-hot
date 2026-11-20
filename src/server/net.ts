@@ -5,6 +5,11 @@
  * - HTML 抓取前检查 robots.txt（RFC 9309 子集：最长匹配优先、平局允许、4xx 允许、5xx 全禁、缓存 24h）
  */
 
+import http from 'node:http';
+import https from 'node:https';
+import type { IncomingHttpHeaders } from 'node:http';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
+
 const UA = 'HotPulseBot/2.1 (+https://github.com/hotpulse; contact: local)';
 
 const MAX_CONCURRENCY = 4;
@@ -139,22 +144,116 @@ function allowedBy(rules: RobotsRules, path: string): boolean {
   return best ? best.allow : true;
 }
 
+interface RawResponse {
+  status: number;
+  headers: IncomingHttpHeaders;
+  body: Buffer;
+  location?: string;
+}
+
+/**
+ * 用 Node 原生 http/https 发起请求。
+ * 不使用全局 fetch（undici）：Node 24 在超时中断连接时会触发
+ * Parser.finish 断言并直接杀死进程。
+ */
+function requestOnce(
+  target: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  init?: { method?: string; body?: string }
+): Promise<RawResponse> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+
+    const method = init?.method || 'GET';
+    const body = init?.body;
+    const lib = target.startsWith('https:') ? https : http;
+    const req = lib.request(
+      target,
+      {
+        method,
+        headers: {
+          'User-Agent': UA,
+          'Accept-Encoding': 'gzip, deflate, br',
+          ...(body ? { 'Content-Length': String(Buffer.byteLength(body)) } : {}),
+          ...headers
+        }
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        const location = res.headers.location;
+        if (status >= 300 && status < 400 && location) {
+          res.resume();
+          finish(() =>
+            resolve({
+              status,
+              headers: res.headers,
+              body: Buffer.alloc(0),
+              location: new URL(location, target).toString()
+            })
+          );
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let size = 0;
+        res.on('data', (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > 8 * 1024 * 1024) {
+            res.destroy(new Error('响应内容过大'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => finish(() => resolve({ status, headers: res.headers, body: Buffer.concat(chunks) })));
+        res.on('error', (err) => finish(() => reject(err)));
+      }
+    );
+
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`请求超时（${timeoutMs}ms）`)));
+    req.on('error', (err) => finish(() => reject(err)));
+    req.end(body);
+  });
+}
+
+function decompress(buf: Buffer, encoding: string): Buffer {
+  const enc = encoding.toLowerCase();
+  try {
+    if (enc.includes('br')) return brotliDecompressSync(buf);
+    if (enc.includes('gzip')) return gunzipSync(buf);
+    if (enc.includes('deflate')) return inflateSync(buf);
+  } catch {
+    // 压缩头与实际内容不符时退回原始字节
+  }
+  return buf;
+}
+
 async function send(
   url: string,
   headers: Record<string, string>,
-  timeoutMs: number
+  timeoutMs: number,
+  init?: { method?: string; body?: string }
 ): Promise<{ status: number; text: string; url: string; contentType: string }> {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': UA, ...headers },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(timeoutMs)
-  });
-  const contentType = res.headers.get('content-type') || '';
-  const buf = await res.arrayBuffer();
-  return { status: res.status, text: decode(buf, contentType), url: res.url || url, contentType };
+  let current = url;
+  for (let hop = 0; hop < 4; hop += 1) {
+    const res = await requestOnce(current, headers, timeoutMs, init);
+    if (res.location) {
+      current = res.location;
+      continue;
+    }
+    const contentType = String(res.headers['content-type'] || '');
+    const raw = decompress(res.body, String(res.headers['content-encoding'] || ''));
+    return { status: res.status, text: decode(raw, contentType), url: current, contentType };
+  }
+  throw new Error('重定向次数过多');
 }
 
-function decode(buf: ArrayBuffer, contentType: string): string {
+function decode(buf: Uint8Array, contentType: string): string {
   const match = /charset=([^;]+)/i.exec(contentType);
   const charset = (match?.[1] || 'utf-8').trim().replace(/["']/g, '').toLowerCase();
   try {
@@ -193,6 +292,9 @@ export interface FetchOptions {
   headers?: Record<string, string>;
   timeoutMs?: number;
   retries?: number;
+  /** 少数公开接口（如掘金推荐流）只接受 POST */
+  method?: 'GET' | 'POST';
+  body?: string;
 }
 
 export interface FetchResult {
@@ -225,7 +327,12 @@ export async function politeFetch(url: string, options: FetchOptions = {}): Prom
     await acquire();
     let result: FetchResult | null = null;
     try {
-      result = await send(url, { Accept: '*/*', ...options.headers }, timeoutMs);
+      result = await send(
+        url,
+        { Accept: '*/*', ...options.headers },
+        timeoutMs,
+        options.method || options.body ? { method: options.method, body: options.body } : undefined
+      );
     } catch (e) {
       lastErr = e instanceof Error ? e : new Error(String(e));
     } finally {

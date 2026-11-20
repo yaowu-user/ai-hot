@@ -1,4 +1,12 @@
 import type { ReactNode } from 'react';
+import { clsx } from 'clsx';
+import type { ClassValue } from 'clsx';
+import { twMerge } from 'tailwind-merge';
+
+/** 合并 Tailwind 类名（Aceternity UI 组件通用工具） */
+export function cn(...inputs: ClassValue[]): string {
+  return twMerge(clsx(inputs));
+}
 
 export function pad(n: number): string {
   return String(n).padStart(3, '0');
@@ -11,6 +19,13 @@ export function timeAgo(iso?: string | null): string {
   if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
   if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
   return `${Math.floor(diff / 86400)} 天前`;
+}
+
+/** 完整本地时间，用于悬停提示与复制内容 */
+export function fmtDateTime(iso?: string | null): string {
+  const d = new Date(iso || '');
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('zh-CN', { hour12: false });
 }
 
 export function clock(iso?: string | null): string {

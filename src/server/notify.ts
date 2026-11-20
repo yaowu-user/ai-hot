@@ -104,10 +104,40 @@ function escapeHtml(s: unknown): string {
     .replace(/"/g, '&quot;');
 }
 
+/** 邮件里的摘要：优先全文摘要，其次 AI 一句话摘要，最后回退原文摘要 */
+function pickSummary(x: {
+  digest?: string;
+  digestAi?: boolean;
+  aiChecked?: boolean;
+  summary?: string;
+  originalSummary?: string;
+}): string {
+  return (
+    (x.digestAi && x.digest) ||
+    (x.aiChecked && x.summary) ||
+    x.digest ||
+    x.summary ||
+    x.originalSummary ||
+    ''
+  ).trim();
+}
+
+/** 原文内容：默认折叠；不支持 <details> 的客户端会直接展开显示 */
+function excerptHtml(content?: string): string {
+  const body = String(content || '').trim();
+  if (body.length < 200) return '';
+  return `
+    <details style="margin-top:8px;">
+      <summary style="cursor:pointer;font:11px/1.8 monospace;color:#7cffb2;letter-spacing:.08em;">原文内容</summary>
+      <div style="margin-top:6px;padding:10px 12px;border:1px solid #1d2b24;background:#060d09;color:#8fb3a2;font-size:12.5px;line-height:1.75;white-space:pre-wrap;">${escapeHtml(body.slice(0, 1200))}</div>
+    </details>`;
+}
+
 export function renderSignalEmail(signals: Signal[]): string {
   const rows = signals
-    .map(
-      (s) => `
+    .map((s) => {
+      const summary = pickSummary(s);
+      return `
       <tr>
         <td style="padding:12px 0;border-bottom:1px solid #1d2b24;">
           <div style="font:11px/1.6 monospace;color:#5f8a76;letter-spacing:.08em;">
@@ -116,9 +146,11 @@ export function renderSignalEmail(signals: Signal[]): string {
           <a href="${escapeHtml(s.url)}" style="color:#9dffc6;font-size:15px;text-decoration:none;display:block;margin-top:4px;">
             ${escapeHtml(s.title)}
           </a>
+          ${summary ? `<div style="color:#8fb3a2;font-size:13px;line-height:1.7;margin-top:4px;">${escapeHtml(summary)}</div>` : ''}
+          ${excerptHtml(s.content)}
         </td>
-      </tr>`
-    )
+      </tr>`;
+    })
     .join('');
   return `
   <div style="background:#05080a;padding:28px;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;">
@@ -143,8 +175,9 @@ export function renderHotspotEmail(hotspots: Hotspot[]): string {
   const blocks = [...groups.entries()]
     .map(([domain, list]) => {
       const rows = list
-        .map(
-          (h) => `
+        .map((h) => {
+          const summary = pickSummary(h);
+          return `
           <tr>
             <td style="padding:10px 0;border-bottom:1px solid #1d2b24;">
               <div style="font:11px/1.6 monospace;color:#5f8a76;letter-spacing:.08em;">
@@ -153,10 +186,11 @@ export function renderHotspotEmail(hotspots: Hotspot[]): string {
               <a href="${escapeHtml(h.url)}" style="color:#9dffc6;font-size:15px;text-decoration:none;display:block;margin-top:4px;">
                 ${escapeHtml(h.title)}
               </a>
-              <div style="color:#8fb3a2;font-size:13px;line-height:1.7;margin-top:4px;">${escapeHtml(h.summary)}</div>
+              ${summary ? `<div style="color:#8fb3a2;font-size:13px;line-height:1.7;margin-top:4px;">${escapeHtml(summary)}</div>` : ''}
+              ${excerptHtml(h.content)}
             </td>
-          </tr>`
-        )
+          </tr>`;
+        })
         .join('');
       return `
       <div style="margin-top:22px;">

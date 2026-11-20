@@ -1,20 +1,38 @@
 # 热点内容获取：需求与方案
 
-> 版本：1.0 · 日期：2026-11-19
-> 适用模块：`src/server/sources.ts`、`src/server/ai.ts`、`src/server/scheduler.ts`、Prisma 数据模型、热点流前端
-> 调研方式：Firecrawl MCP 检索 + Context7 MCP 文档查询（结论与链接见第 11 节）
+> 版本：2.0 · 日期：2026-11-20
+> 状态：已落地，内容与当前代码一致（v1.0 为 2026-11-19 的初始方案，已被本文覆盖）
+> 适用文件：`src/server/sources.ts`、`net.ts`、`dedupe.ts`、`relevance.ts`、`quality.ts`、`ai.ts`、`enrich.ts`、`extract.ts`、`scheduler.ts`、`store.ts`、`notify.ts`、`routes/api.ts`、`prisma/schema.prisma`、`src/client/**`、`skills/hotpulse/**`
 
 ---
 
-## 1. 背景与目标
+## 1. 目标与当前能力
 
-当前热点来源只有 6 个固定源（HN / GitHub / arXiv / 量子位 / 极客公园 / 雷锋网），存在三个问题：
+目标：在不接入付费 API、不依赖平台密钥的前提下，建立一个**多渠道、可限频、可去重、可 AI 校验**的热点采集链路，并让"查热点"这件事既能用网页完成，也能被 AI 编程工具直接调用。
 
-1. **渠道不全面**：缺少搜索引擎入口，覆盖不到大量只在新闻搜索里出现的事件。
-2. **没有真正的跨源合并**：`Item.id = hash(source|url|title)`，同一篇报道被多个源收录时会重复入库，无法形成"多源印证"。
-3. **可信度不可量化**：AI 只输出热度分，无法区分"官方一手发布"与"营销号搬运"。
+当前已实现的能力：
 
-目标：在不接入付费 API、不依赖平台密钥的前提下，建立一个**多渠道、可限频、可去重、可 AI 校验**的热点采集链路。
+1. **35 个信息源**：RSS 24 个 + 新闻池 5 个 + HTML 兜底 1 个 + 搜索 1 个 + 平台 API 4 个。
+2. **统一礼貌抓取**：按 host 限频、全局并发、超时重试、robots.txt、连续失败熔断。
+3. **三路去重 + 跨源合并**：URL 规范化、标题指纹、近似标题；同一事件合并为一条并记录 `refs`。
+4. **质量门**：72 小时时效、黑名单、低质文本、关键词匹配、来源层级、多源印证。
+5. **AI 核验**：价值分、可信度、相关性理由、摘要与标签；不可用时自动降级为规则排序。
+6. **内容增强**：仅入选条目抓正文；全文摘要 AI 优先、正文兜底；正文默认折叠。
+7. **通知**：SSE 实时推送、顶栏铃铛"本轮新增"计数、邮件（原文可折叠）。
+8. **Agent Skill**：`skills/hotpulse` 把上述能力封装成跨工具可导入的技能。
+
+### 1.1 与 v1.0 文档的差异
+
+| 项目 | v1.0 描述 | v2.0 现状（与代码一致） |
+| --- | --- | --- |
+| 信息源 | 17 个渠道条目（含 Google News / Bing News） | 35 个；移除 Google News，仅保留 Bing 搜索 RSS |
+| 新增来源 | - | 36氪、IT之家、智东西、少数派、开源中国、Product Hunt、NVIDIA、Google AI、微软研究院、WIRED AI、Simon Willison、MarkTechPost、Lobsters、掘金（API）、中国新闻网、共同网、HotACG、Anime Corner |
+| 判定门槛 | `score ≥ 60` 且 `credibility ≥ 55` | `score ≥ 70` 且 `credibility ≥ 65`，不满足进 `pending` 而非直接丢弃 |
+| 判定结果 | 入榜 / 丢弃 | `verified` 已核验 / `pending` 待确认 / `rejected` 丢弃 |
+| 可信度 | 仅 AI 输出 | 规则基准分（来源层级 + 多源 + 时效 + 质量）与 AI 分加权融合 |
+| 数据模型 | `fingerprint/refs/credibility/sources/aiChecked` | 另增 `Item.content/digest/digestAi/metrics`、`Signal.credibility/aiReason/status/reason`、`Hotspot.aiReason/status/reason` |
+| 内容展示 | 标题 + 摘要 | 双时间、全文摘要、正文折叠、互动数据、AI 理由折叠、一键复制 |
+| 调用方式 | 仅网页 | 网页 + Agent Skill（`skills/hotpulse`） |
 
 ---
 
@@ -22,259 +40,365 @@
 
 ### 2.1 功能性需求
 
-| 编号 | 需求 | 说明 |
-| --- | --- | --- |
-| F1 | 多源聚合 | 至少覆盖：官方/一线媒体 RSS、中文科技媒体 RSS、社区热度、学术预印本、搜索引擎新闻结果（Google News / Bing News 的 RSS 输出） |
-| F2 | 无 API 搜索入口 | 使用搜索引擎公开的 RSS 输出作为"网络搜索"，不申请任何 API Key |
-| F3 | HTML 页面抓取 | 对没有稳定 RSS 的站点，用 Cheerio 解析列表页/文章页作为补充与兜底 |
-| F4 | 礼貌抓取 | 按 host 限频、并发上限、超时、重试退避、固定 UA、遵守 robots.txt |
-| F5 | 去重 | URL 规范化 + 标题指纹 + 近似标题相似度，三路去重 |
-| F6 | 跨源合并 | 同一事件的多源报道合并为一条 Item，记录全部来源引用（`refs`） |
-| F7 | AI 校验 | AI 输出热度分、摘要、标签、**可信度分**；低可信度不入榜 |
-| F8 | 降级可用 | AI 不可用时按"来源权重 + 时效 + 交叉源数"规则排序，链路不断 |
-| F9 | 可观测 | 每轮采集记录每个源的抓取结果/错误，前端与 API 可见 |
+| 编号 | 需求 | 说明 | 实现位置 |
+| --- | --- | --- | --- |
+| F1 | 多源聚合 | 官方/一线媒体 RSS、中文科技媒体、社区、学术、搜索入口 | `sources.ts` |
+| F2 | 无 API 搜索入口 | 使用搜索引擎公开 RSS 输出，不申请 Key | `sources.ts` `SEARCH_SOURCES` |
+| F3 | HTML 抓取兜底 | Cheerio 解析列表页 | `sources.ts` `HTML_SOURCES` |
+| F4 | 礼貌抓取 | 限频、并发、超时、重试、UA、robots、熔断 | `net.ts` |
+| F5 | 去重 | URL 规范化 + 标题指纹 + 近似标题（Dice ≥ 0.82） | `dedupe.ts` |
+| F6 | 跨源合并 | 同一事件合并，记录全部来源 `refs` | `dedupe.ts`、`store.ts` |
+| F7 | 质量门 | 时效、黑名单、低质文本、关键词匹配、来源层级 | `relevance.ts`、`quality.ts` |
+| F8 | AI 校验 | 价值分、可信度、相关性理由、摘要、标签 | `ai.ts`、`quality.ts` |
+| F9 | 降级可用 | AI 不可用时规则排序，链路不断 | `quality.ts`、`scheduler.ts` |
+| F10 | 内容增强 | 仅入选条目抓正文，生成全文摘要 | `enrich.ts`、`extract.ts` |
+| F11 | 通知 | SSE 实时推送、铃铛本轮新增计数、邮件可折叠 | `notify.ts`、`Topbar.tsx` |
+| F12 | Agent Skill | 查询、扫描、关键词、诊断、日报 | `skills/hotpulse/**` |
 
 ### 2.2 非功能性需求
 
-| 编号 | 需求 | 指标 |
+| 编号 | 需求 | 当前实现 |
 | --- | --- | --- |
-| N1 | 频率 | 同一 host 请求间隔 ≥ 1.2s（带 ±30% 抖动）；全局并发 ≤ 4；单源超时 12s |
-| N2 | 合规 | 仅抓取公开、无需登录的页面；不绕过验证码/反爬；robots 禁止的路径不抓 |
-| N3 | 配额 | AI 每批 8/10 条，单轮热点判定 ≤ 5 个领域 × 1 批，避免打爆免费额度 |
-| N4 | 稳定性 | 单源失败不影响整轮；连续失败仅记录错误 |
-| N5 | 性能 | 单轮全量采集在 90s 内完成（受限于限频，允许串行排队） |
+| N1 | 频率 | 同 host 最小间隔 1200ms（带随机抖动）；全局并发 ≤ 4；单请求超时 12s |
+| N2 | 合规 | 只抓公开页面；robots 禁止路径不抓；不绕过验证码 |
+| N3 | 配额 | 关键词判定每批 8 条；热点判定每批 10 条 |
+| N4 | 稳定性 | 单源失败不影响整轮；连续失败熔断 6 小时 |
+| N5 | 性能 | 单轮采集受限于限频，允许串行排队；扫描期间禁止并发触发 |
+| N6 | 可观测 | 每轮结果写入 `Run.report`，接口与 `/api/state` 可查 |
 
 ### 2.3 验收标准
 
-1. 一轮采集中至少 8 个源返回数据，`RunReport.errors` 中每个失败源都有明确原因。
-2. 同一篇文章同时出现在 Google News 与源站 RSS 时，数据库中只有 1 条 Item，且 `refs` 长度 ≥ 2。
-3. 抓取日志显示任意 host 相邻请求间隔 ≥ 1s；robots 禁止路径被跳过。
-4. 热点条目展示"可信度"与"来源数"；可信度 < 55 的候选不入库。
-5. 断开 AI Key 后仍可产生热点（降级模式），且前端标注"规则排序"。
-6. `npm run typecheck`、`npm run lint`、`npm run build` 全部通过。
+1. 一轮采集至少多个来源返回数据；失败源在 `RunReport.errors` 中有明确原因。
+2. 同一文章被两个来源收录时，数据库中只有 1 条 `Item`，`refs` 长度 ≥ 2。
+3. 任意 host 相邻请求间隔 ≥ 1s；robots 禁止路径被跳过。
+4. 热点条目展示可信度与来源数；不满足门槛的内容进入待确认而非直接丢弃。
+5. 断开 AI Key 后仍能产生热点，前端标注"规则排序"。
+6. `npm run typecheck`、`npm run lint`、`npm run build` 通过。
+7. 网页与 `skills/hotpulse/scripts/hotpulse.mjs` 能同时读取同一份数据。
 
 ---
 
 ## 3. 信息源体系
 
-### 3.1 分层与可信度权重
+### 3.1 层级与可信度
 
-| 层级 | 说明 | 权重区间 | 示例 |
-| --- | --- | --- | --- |
-| L1 官方/一手 | 厂商官方博客、官方公告 | 90-100 | OpenAI News、Google DeepMind Blog |
-| L2 一线媒体 | 有编辑审核机制的科技媒体 | 72-85 | TechCrunch、The Verge、Ars Technica、MIT Technology Review、量子位、爱范儿、钛媒体 |
-| L3 社区/学术 | 社区热度与预印本，需交叉验证 | 60-72 | Hacker News、GitHub Trending、arXiv |
-| L4 聚合搜索 | 覆盖面最广，但含转载/低质内容 | 55-68 | Google News RSS、Bing News RSS |
+来源分为 6 类（含黑名单），用于降级排序、AI 先验、跨源合并选主记录，也是规则可信度的基准：
 
-权重用于：AI 不可用时的降级排序、AI 提示词中的先验信息、跨源合并时选择主记录。
+| 层级（trust） | 说明 | 规则基准分 |
+| --- | --- | --- |
+| `official` | 厂商官方博客、官方公告 | 92 |
+| `media` | 有编辑审核的科技媒体 | 76 |
+| `community` | 社区、预印本、产品榜 | 58 |
+| `search` | 搜索结果 | 52 |
+| `unknown` | 未收录域名 | 40 |
+| `blocked` | 黑名单（百科、内容农场、SEO 站） | 20（直接拒绝） |
 
-### 3.2 渠道清单
+### 3.2 渠道清单（共 35 个）
 
-| key | 名称 | 类型 | 语言 | URL 模板 | 层级 |
-| --- | --- | --- | --- | --- | --- |
-| `google_news` | Google News 搜索 | 搜索 RSS | zh | `https://news.google.com/rss/search?q={q}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans` | L4 |
-| `bing_news` | Bing News 搜索 | 搜索 RSS | zh | `https://www.bing.com/news/search?q={q}&format=rss&setlang=zh-CN` | L4 |
-| `openai` | OpenAI News | RSS | en | `https://openai.com/news/rss.xml` | L1 |
-| `deepmind` | Google DeepMind Blog | RSS | en | `https://deepmind.google/blog/rss.xml` | L1 |
-| `techcrunch` | TechCrunch AI | RSS | en | `https://techcrunch.com/category/artificial-intelligence/feed/` | L2 |
-| `verge_ai` | The Verge AI | RSS | en | `https://www.theverge.com/rss/ai-artificial-intelligence/index.xml` | L2 |
-| `arstechnica` | Ars Technica | RSS | en | `https://feeds.arstechnica.com/arstechnica/technology-lab` | L2 |
-| `mit_tr` | MIT Tech Review | RSS | en | `https://www.technologyreview.com/feed/` | L2 |
-| `ifanr` | 爱范儿 | RSS | zh | `https://www.ifanr.com/feed` | L2 |
-| `tmtpost` | 钛媒体 | RSS | zh | `https://www.tmtpost.com/rss.xml` | L2 |
-| `qbitai` | 量子位 | RSS | zh | `https://www.qbitai.com/feed` | L2 |
-| `geekpark` | 极客公园 | RSS | zh | `https://www.geekpark.net/rss` | L2 |
-| `leiphone` | 雷锋网 | RSS | zh | `https://www.leiphone.com/feed` | L2 |
-| `hn` | Hacker News | JSON API | en | `https://hacker-news.firebaseio.com/v0/` | L3 |
-| `github` | GitHub Search | JSON API | en | `https://api.github.com/search/repositories` | L3 |
-| `arxiv` | arXiv | Atom API | en | `https://export.arxiv.org/api/query` | L3 |
-| `html:*` | HTML 列表兜底 | HTML | - | 站点列表页 + Cheerio 选择器 | L2/L3 |
+**RSS（24）**
 
-> `google_news` / `bing_news` 的查询词为设置中的领域（`settings.domains`），自动 URL 编码；每个领域取前 15 条，避免总量失控。
-> HTML 兜底源仅在其 RSS 连续失败时启用，选择器集中在 `HTML_SOURCES` 中维护。
+| key | 名称 | 语言 | 权重 | trust |
+| --- | --- | --- | --- | --- |
+| `openai` | OpenAI News | en | 95 | official |
+| `deepmind` | Google DeepMind | en | 92 | official |
+| `google_ai` | Google AI Blog | en | 92 | official |
+| `nvidia` | NVIDIA Blog | en | 90 | official |
+| `msr` | Microsoft Research | en | 88 | official |
+| `techcrunch` | TechCrunch | en | 84 | media |
+| `mit_tr` | MIT Technology Review | en | 84 | media |
+| `verge_ai` | The Verge | en | 82 | media |
+| `arstechnica` | Ars Technica | en | 80 | media |
+| `wired_ai` | WIRED AI | en | 78 | media |
+| `qbitai` | 量子位 | zh | 76 | media |
+| `ifanr` | 爱范儿 | zh | 72 | media |
+| `tmtpost` | 钛媒体 | zh | 72 | media |
+| `simonwillison` | Simon Willison | en | 72 | media |
+| `geekpark` | 极客公园 | zh | 70 | media |
+| `leiphone` | 雷锋网 | zh | 70 | media |
+| `oschina` | 开源中国 | zh | 70 | media |
+| `36kr` | 36氪 | zh | 68 | media |
+| `ithome` | IT之家 | zh | 66 | media |
+| `zhidx` | 智东西 | zh | 66 | media |
+| `sspai` | 少数派 | zh | 64 | media |
+| `producthunt` | Product Hunt | en | 64 | community |
+| `marktechpost` | MarkTechPost | en | 62 | media |
+| `lobsters` | Lobsters | en | 58 | community |
 
-### 3.3 为什么用"搜索 RSS"而不是爬搜索结果页
+**新闻池（5）**
 
-- Google/Bing 的搜索结果页依赖 JS 渲染、有验证码与频控，直接爬取既不稳定也不礼貌。
-- 两家提供的 RSS 输出是**公开、无需密钥、为订阅设计**的端点，语义等价于"网络搜索"，且解析成本低。
-- 结论：搜索入口一律走 RSS；HTML 抓取只用于"没有 feed 的正常内容页"。
+| key | 名称 | 语言 | 权重 | trust |
+| --- | --- | --- | --- | --- |
+| `chinanews` | 中国新闻网 | zh | 66 | media |
+| `chinanews_world` | 中国新闻网·国际 | zh | 66 | media |
+| `kyodo_cn` | 共同网 | zh | 74 | media |
+| `hotacg` | HotACG | zh | 56 | media |
+| `animecorner` | Anime Corner | en | 58 | media |
 
-### 3.4 渠道可用性实测（2026-11-19，本地网络）
+**平台 API（4）**
+
+| key | 名称 | 权重 | trust | 说明 |
+| --- | --- | --- | --- | --- |
+| `hn` | Hacker News | 72 | community | 记录点数、评论数 |
+| `github` | GitHub Search | 70 | community | 记录 stars、forks |
+| `arxiv` | arXiv | 66 | community | Atom 接口 |
+| `juejin` | 掘金 | 60 | community | POST 推荐流，过滤 72h + AI 主题，最多 12 条 |
+
+**HTML 兜底（1）**
+
+| key | 名称 | 权重 | trust | 说明 |
+| --- | --- | --- | --- | --- |
+| `solidot` | Solidot | 68 | media | 首页列表 + Cheerio 选择器，最多 15 条 |
+
+**搜索（1）**
+
+| key | 名称 | 权重 | trust | 说明 |
+| --- | --- | --- | --- | --- |
+| `bing_search` | Bing 搜索 | 56 | search | RSS 输出；只保留权威域名，百科/频道/门户页丢弃；最多 20 条 |
+
+### 3.3 搜索入口策略
+
+- 搜索词来自监控关键词与设置中的领域，自动 URL 编码。
+- Bing 搜索结果中，仅 `OFFICIAL_HOSTS` / `MEDIA_HOSTS` / `COMMUNITY_HOSTS` 内域名可入库。
+- 搜索结果条目在判定时要求 ≥ 2 个独立权威来源印证，否则进待确认。
+
+### 3.4 未接入的渠道与原因（2026-11-20 复核）
 
 | 渠道 | 结果 | 处置 |
 | --- | --- | --- |
-| 11 个 RSS（OpenAI / DeepMind / TechCrunch / The Verge / Ars Technica / MIT TR / 量子位 / 极客公园 / 雷锋网 / 爱范儿 / 钛媒体） | 200 且为合法 RSS | 启用 |
-| Solidot 首页 HTML | 200，`.bg_htit h2 a[href*="/story?sid="]` 可解析，robots 允许 | 作为 HTML 抓取源启用 |
-| HN Firebase / GitHub Search / arXiv Atom | 200 | 启用 |
-| Google News RSS | 连接失败（当前网络不可达） | 保留适配器，连续失败 2 次后熔断 6 小时 |
-| Bing News RSS | 被重定向到门户首页，非 RSS | 同上，熔断 + 明确报错 |
-| Bing 网页搜索 `cn.bing.com/search` | 可解析，但 robots.txt 明确 `Disallow: /search` | **不抓取** |
-| 百度新闻搜索 | 跳转验证码页 | 不抓取 |
-| 搜狗新闻搜索 | 验证码 + robots 禁止 | 不抓取 |
-| 机器之心 `https://www.jiqizhixin.com/rss` | 返回 SPA HTML，已无 RSS | 移除，替换为爱范儿/钛媒体 |
+| Google News RSS | 当前网络不可达 | 移除适配器，仅保留 Bing |
+| Gitee | 匿名 API 返回空/反爬 | 不接入 |
+| Reddit | 网络不可达 | 不接入 |
+| CSDN | 无 RSS 且域名在黑名单 | 不接入 |
+| 知乎 | RSS 为空 | 不接入 |
+| GitHub Trending | 页面抓取不稳定且无发布时间 | 不接入 |
+| 机器之心 | 已无可解析 RSS | 不接入 |
 
-> 源熔断：同一源连续失败 2 次后 6 小时内不再请求，错误仍会记录在 `RunReport.errors`，避免每轮都撞不可达地址。
+### 3.5 垂直来源主题映射
 
----
-
-## 4. 无 API 抓取策略
-
-按优先级依次降级：
-
-1. **公开 RSS/Atom**（首选）：`rss-parser` 解析，字段缺失时用 `contentSnippet`/`summary` 兜底。
-2. **搜索 RSS**（补充）：同一套解析器，额外从标题 `"标题 - 媒体名"` 中提取媒体名作为 `sourceName`。
-3. **HTML 列表页**（兜底）：`fetch` 取 HTML → Cheerio 选择器提取 `{title, url}` → 再按需抓文章页提取 `og:description`。
-4. **失败即记录**：不重试超过 2 次，不递归翻页（只取列表首页）。
+`relevance.ts` 中的 `SOURCE_TOPICS` 让垂直来源天然命中主题（共同网 → 日本；HotACG / Anime Corner → 动漫），避免这些源因标题未出现关键词而被漏掉。
 
 ---
 
-## 5. 礼貌抓取与合规
+## 4. 采集与合规
 
-实现于 `src/server/net.ts`，所有对外请求必须经过它。
+所有对外请求必须经过 `src/server/net.ts` 的 `politeFetch`：
 
 | 规则 | 实现 |
 | --- | --- |
-| 固定 User-Agent | `HotPulseBot/2.1 (+https://github.com/hotpulse; contact: local)`，不伪装浏览器 |
-| host 限频 | 每 host 记录 `lastAt`，最小间隔 1200ms，叠加 0-30% 随机抖动 |
-| 全局并发 | 简单信号量，上限 4 |
-| 超时 | `AbortSignal.timeout(12000)` |
-| 重试 | 仅对网络错误/429/5xx 重试，最多 2 次，退避 800ms × 2^n + 抖动 |
-| robots.txt | 仅对 HTML 页面抓取启用；RSS/官方 API 视为订阅端点不检查 |
-| robots 语义（RFC 9309） | 最长匹配优先，平局允许 Allow；4xx → 允许；5xx/网络失败 → 视为全站禁止；结果缓存 24h |
-| Crawl-delay | 若 robots 声明且大于 1.2s，则使用 robots 的值作为该 host 最小间隔 |
-| 数据最小化 | 只取标题、链接、摘要、发布时间，不抓全文、不存图片 |
+| 固定 UA | `HotPulseBot/2.1 (+https://github.com/hotpulse; contact: local)`，不伪装浏览器 |
+| host 限频 | 每 host 最小间隔 1200ms，叠加随机抖动 |
+| 全局并发 | 信号量上限 4 |
+| 超时 | 12s |
+| 重试 | 仅网络错误 / 429 / 5xx，最多 2 次，指数退避 |
+| 方法 | 支持 `GET` / `POST`（掘金推荐流使用 POST） |
+| robots.txt | 仅 HTML 抓取启用；RSS/API 视为订阅端点 |
+| 熔断 | 同一源连续失败后 6 小时内不再请求，其他源不受影响 |
+| 数据最小化 | 只取标题、链接、摘要、发布时间；正文仅对入选条目抓取 |
 
 ---
 
-## 6. 多源聚合与去重
+## 5. 质量门
 
-### 6.1 URL 规范化
+### 5.1 基础过滤（`relevance.ts`）
 
-`canonicalUrl(url)`：
+- **时效**：默认只收最近 **72 小时**（`isRecent`）。
+- **AI 相关性**：`AI_RELEVANCE_RE` 覆盖英文 AI 词（LLM、GPT、Agent、GPU 等，按词边界）与中文词（人工智能、大模型、智能体、算力、芯片、编程、提示词等）。
+- **低质识别**：`looksLowQuality` 过滤招聘、课程、优惠、引流、公众号导流、标题过短等。
+- **关键词匹配**：英文按词边界，中文按短语；支持少量近义词（如「动漫 → 动画/番剧/二次元」）。
+- **黑名单域名**：百科、内容农场、SEO 站直接拒绝。
 
-1. 统一小写 scheme/host，去掉 `www.` 前缀；
-2. 删除跟踪参数：`utm_*`、`fbclid`、`gclid`、`spm`、`from`、`ref`、`source`、`share_*`；
-3. 丢弃 hash；
-4. 其余 query 参数按 key 排序后重新拼接；
-5. 去掉末尾 `/`（根路径除外）。
+### 5.2 可信度计算（`quality.ts`）
 
-Google News 的文章链接是跳转型不透明 ID，无法在不额外请求的前提下还原真实地址，因此这类条目**只参与标题指纹去重**，不参与 URL 去重。
-
-### 6.2 标题指纹与近似判重
-
-- `titleFingerprint`：去 HTML 实体 → 去媒体后缀（` - 媒体名`、`｜xxx`、`| xxx`）→ 转小写 → 去标点/空白/emoji。
-- 精确指纹相同 → 判定重复。
-- 近似判重：对指纹做字符 bigram 集合，计算 Dice 系数，`≥ 0.82` 判定为同一事件（参考 SimHash 思路的轻量替代，候选量级仅数百条/轮，无需 64-bit 指纹索引）。
-
-### 6.3 合并策略
-
-- 主记录选择：URL 等级（有真实 URL 优先）→ 来源权重高者 → 发布时间早者。
-- `Item.id = hash(canonicalUrl || titleFingerprint)`，保证跨轮次稳定。
-- `Item.refs`：JSON 数组，元素 `{source, sourceName, url}`，去重后累计，长度即"来源数"。
-- `summary` 取最长的一条；`publishedAt` 取最早时间。
-
-### 6.4 跨源印证的意义
-
-`refs.length ≥ 2` 是 AI 可信度的重要证据：独立媒体重复报道同一事件，比单一来源更可信。该数值会作为 AI 输入的一部分，也在降级排序中加分。
-
----
-
-## 7. AI 分析与人机校验
-
-### 7.1 关键词信号（保持现有语义，增加来源先验）
-
-输入补充 `source` 层级权重；输出仍为 `{id, relevant, fake, fakeReason, score}`。
-
-### 7.2 热点判定（新增可信度）
-
-输入字段：`id/title/summary/source/time/sources`（`sources` 为交叉来源数与来源名列表）。
-
-输出：
-
-```json
-[{ "id": "…", "score": 88, "credibility": 86, "summary": "一句话热点", "tags": ["大模型", "开源"] }]
+```
+规则分 = 层级基准分 + 多源加分（每个额外独立域名 +6，最多 +18）
+        + 时效加分（≤24h +8，≤72h +4）+ 质量加分（非低质 +4）
+最终分 = AI 分 > 0 ? AI 分 × 0.75 + 规则分 × 0.25 : 规则分
 ```
 
-- `credibility`（0-100）考量：来源层级、是否多源印证、是否为官方一手、是否存在标题党/传闻措辞。
-- 入库门槛：`score ≥ 60` 且 `credibility ≥ 55`；`credibility < 55` 的候选丢弃并计入 `RunReport`。
-- 交叉源加分：`refs ≥ 2` 时最终热度 `min(100, score + 5)`。
+"独立来源"按不同域名统计，官方与权威媒体才计入 `trustedPublishers`。
 
-### 7.3 降级策略
+### 5.3 判定结果
+
+| 结果 | 条件（有 AI） | 条件（无 AI） |
+| --- | --- | --- |
+| `rejected` | 未命中关键词、AI 判假、AI 判无关；热点另需标题体现 AI 主题 | 同左（跳过 AI 相关条件） |
+| `pending` | 价值分 < 70、可信度 < 65、搜索来源缺第二来源、域名未知 | 仅摘要命中且单来源、来源未知、社区单来源 |
+| `verified` | 以上全部满足 | 官方一手；或标题命中且有 ≥ 2 个独立权威来源 |
+
+- `pending` 不是丢弃：仍入库，前端需标注"待确认"，API 默认不返回。
+- 交叉来源 `refs ≥ 2` 时最终热度 `min(100, score + 5)`。
+
+### 5.4 数量限额（防止刷屏）
+
+| 场景 | 限额 |
+| --- | --- |
+| 采集阶段每关键词 | 最多 12 条候选 |
+| 关键词热点（新增关键词回扫） | 每个关键词最多 6 条已核验 + 4 条待确认 |
+| 领域热点 | 候选池 480 条，按来源各取 15 条；领域内按官方 8 / 媒体 10 / 社区 6 / 其他 4 排序后取 24 条；每领域最多 8 条（已核验 ≤ 6，待确认 ≤ 4） |
+| 已核验内容 | 不重复送审 |
+
+---
+
+## 6. AI 分析
+
+| 项 | 当前实现 |
+| --- | --- |
+| 提供方 | OpenRouter |
+| 模型 | `OPENROUTER_MODEL`，默认 `deepseek/deepseek-chat` |
+| 开关 | 配置 `OPENROUTER_API_KEY` 后启用；`aiEnabled=false` 时全量走规则 |
+| 信号判定输出 | `{ id, relevant, fake, fakeReason, score, reason }` |
+| 热点判定输出 | `{ id, score, credibility, summary, tags, reason }` |
+| 批大小 | 信号 8 条 / 批；热点 10 条 / 批 |
+| 摘要 | 为入选条目生成全文摘要，写入 `Item.digest`，`digestAi=true` |
+| 失败处理 | 单批失败只影响该批；全部批次失败时本轮记错误并降级 |
+| 额度耗尽 | 429 后停止后续 AI 调用，规则排序兜底 |
+
+降级矩阵：
 
 | 情况 | 行为 |
 | --- | --- |
-| 未配置 AI Key | 规则排序：来源权重 + 时效衰减 + 交叉源加分；`aiChecked=false` |
-| AI 单批失败 | 该批走规则排序，其他批不受影响 |
-| AI 返回非法 JSON | 视为该批失败 |
-| 免费额度耗尽（429） | 停止本轮后续 AI 调用，全部降级 |
-
-### 7.4 配额控制
-
-- 关键词判定：每关键词最多 12 条，批 8。
-- 热点判定：每轮最多 5 个领域，每领域最多 18 条，批 10。
-- 已入榜内容不再重复送审（沿用现有 `hotspotItemIds` 逻辑）。
+| 未配置 Key | 规则排序，`aiChecked=false`，前端提示"规则排序" |
+| 单批失败 | 该批规则排序，其余批正常 |
+| 返回非法 JSON | 该批视为失败 |
+| 额度耗尽（429） | 后续 AI 调用全部跳过，本轮整体降级 |
 
 ---
 
-## 8. 数据模型变更
+## 7. 去重与多源合并（`dedupe.ts`）
 
-```prisma
-model Item {
-  // …原有字段
-  fingerprint String @default("")   // 标题指纹
-  refs        String @default("[]") // JSON: [{source,sourceName,url}]
-}
+1. **URL 规范化**：统一 scheme/host、去 `www.`、删除跟踪参数（`utm_*`、`fbclid`、`gclid`、`spm`、`from`、`ref` 等）、丢弃 hash、参数排序、去末尾 `/`。
+2. **标题指纹**：去 HTML 实体、去媒体后缀、转小写、去标点/空白/emoji。
+3. **近似判重**：字符 bigram 集合的 Dice 系数 ≥ **0.82** 判定同一事件。
+4. **合并策略**：主记录按 URL 有效性 → 来源权重 → 发布时间选择；`Item.id` 由规范化 URL 或标题指纹生成，跨轮次稳定。
+5. **`refs`**：JSON 数组 `{source, sourceName, url}`，去重累计，长度即"来源数"。
+6. **字段取值**：`summary` 取最长一条，`publishedAt` 取最早时间。
 
-model Hotspot {
-  // …原有字段
-  credibility Int     @default(0)  // AI 可信度 0-100
-  sources     Int     @default(1)  // 交叉来源数
-  aiChecked   Boolean @default(false)
-}
+---
+
+## 8. 数据模型（`prisma/schema.prisma`）
+
+| 模型 | 关键字段 |
+| --- | --- |
+| `Keyword` | `id / word / domain / notify / createdAt` |
+| `Item` | `source / sourceName / lang / title / url / summary / fingerprint / refs / metrics / content / digest / digestAi / publishedAt / fetchedAt` |
+| `Signal` | `keywordId / keyword / domain / itemId / score / credibility / aiReason / aiChecked / notify / status / reason / createdAt` |
+| `Hotspot` | `domain / itemId / summary / tags / score / credibility / sources / aiReason / aiChecked / status / reason / createdAt` |
+| `Run` | `type / at / report(JSON)` |
+| `Setting` | `key / value` |
+
+说明：
+
+- `metrics` 存互动数据（HN 点数/评论、GitHub stars/forks），每轮对已入库条目刷新。
+- `status` 取值 `verified` / `pending`；`reason` 为规则判定原因，`aiReason` 为 AI 相关性理由。
+- 数据库为 SQLite，默认 `prisma/dev.db`。
+
+---
+
+## 9. 摘要与正文（`enrich.ts` / `extract.ts`）
+
+- **只对入选条目**（已通过质量门、准备入库的信号与热点）抓取正文，避免无意义请求。
+- 正文抽取失败只记错误，不影响扫描主流程。
+- `content` 保存正文节选，前端默认折叠，用户展开才看。
+- `digest` 优先使用 AI 全文摘要；AI 不可用时取正文开头，`digestAi=false`。
+- 邮件模板使用 `<details>` 折叠原文，不支持折叠的客户端会直接展开。
+
+---
+
+## 10. 通知
+
+| 通道 | 行为 |
+| --- | --- |
+| SSE `/api/events` | 广播 `scan-start`、`scan`、`signals`、`hotspots`、`status` |
+| 顶栏铃铛 | 显示"本轮新增热点"条数，点击可定位 |
+| 邮件 | 仅在配置开启且存在已核验条目时发送；主题如 `[HOTPULSE] 本期 N 条已核验热点` |
+| 关键词通知 | `Keyword.notify` 为 false 时该词的信号不发邮件 |
+
+---
+
+## 11. HTTP 接口（`src/server/routes/api.ts`）
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/api/state` | 一次性返回状态、设置、最近 100 条信号、120 条热点 |
+| GET | `/api/health` | 健康检查 |
+| GET | `/api/events` | SSE 实时事件 |
+| POST | `/api/keywords` | 新增关键词（立即回扫） |
+| PATCH | `/api/keywords/:id` | 修改关键词 |
+| DELETE | `/api/keywords/:id` | 删除关键词 |
+| POST | `/api/settings` | 保存领域、频率、邮件设置并重新排程 |
+| POST | `/api/run` | 手动触发采集 / 热点 / 全部 |
+| POST | `/api/test-email` | 发送测试邮件 |
+
+注意：`/api/state` 只返回最近 100 条信号与 120 条热点，超出部分网页与 CLI 都不可见。
+
+---
+
+## 12. Agent Skill（`skills/hotpulse`）
+
+| 文件 | 作用 |
+| --- | --- |
+| `SKILL.md` | 技能入口与行为约束（frontmatter 仅 `name` + `description`） |
+| `scripts/hotpulse.mjs` | 零依赖 CLI：`doctor / status / scan / hotspots / signals / detail / keywords / add / update / remove / watch / digest / settings` |
+| `scripts/install.mjs` | 复制到各工具技能目录（默认复制，`--link` 建链接，`--force` 覆盖） |
+| `references/cli.md` | 全部命令与参数 |
+| `references/api.md` | HTTP 接口与 SSE 事件 |
+| `references/fields.md` | 字段含义 |
+| `references/playbooks.md` | 常见工作流 |
+| `assets/digest-template.md` | 日报模板 |
+
+安装位置：项目级 `.trae/skills/hotpulse`；用户级已同步到 `.trae-cn`、`.trae`、`.claude`、`.agents`、`.codex`、`.codebuddy`、`.qoder-cn`、`.zcode`、`.workbuddy`、`.workbuddy-ai` 的 `skills/` 目录。修改源目录后需重新执行安装并加 `--force`。
+
+---
+
+## 13. 前端对应关系
+
+| 页面 / 组件 | 职责 |
+| --- | --- |
+| `pages/RadarPage.tsx` | 热点流主页面 |
+| `pages/KeywordsPage.tsx` | 监控词管理 |
+| `pages/SearchPage.tsx` | 全量搜索 |
+| `components/Feed.tsx` | 列表容器、分页、一键展开/复制 |
+| `components/FeedItem.tsx` | 双时间、来源层级、互动数据、摘要与正文折叠、AI 理由 |
+| `components/Topbar.tsx` | 铃铛"本轮新增"、扫描入口、设置 |
+| `components/KeywordPanel.tsx` | 关键词增删改与回扫 |
+| `components/SettingsDialog.tsx` | 领域、频率、邮件设置 |
+| `api.ts` / `App.tsx` | `/api/state` 拉取 + SSE 增量更新 |
+
+---
+
+## 14. 实施状态与命令
+
+| 步骤 | 状态 | 文件 |
+| --- | --- | --- |
+| 礼貌抓取层 | 完成 | `net.ts` |
+| 去重与合并 | 完成 | `dedupe.ts` |
+| 多源适配器 | 完成（35 源） | `sources.ts` |
+| 基础质量规则 | 完成 | `relevance.ts` |
+| 判定与可信度 | 完成 | `quality.ts` |
+| AI 判定与摘要 | 完成（当前额度受限） | `ai.ts` |
+| 正文与摘要增强 | 完成 | `enrich.ts`、`extract.ts` |
+| 调度与限额 | 完成 | `scheduler.ts` |
+| 数据读写 | 完成 | `store.ts`、`db.ts` |
+| 通知 | 完成 | `notify.ts` |
+| HTTP 接口 | 完成 | `routes/api.ts` |
+| Agent Skill | 完成 | `skills/hotpulse/**` |
+
+验证命令：
+
+```powershell
+npm run typecheck
+npm run lint
+npm run build
+npm start          # 或 npm run dev
 ```
 
-- `src/shared/types.ts` 同步新增 `SourceRef`、`Item.fingerprint/refs`、`Hotspot.credibility/sources/aiChecked`。
-- 迁移：`prisma migrate dev --name hotspot_credibility`；旧数据由 default 值补齐，无需回填。
-- `store.ts` 负责 `refs` 的 JSON 序列化/反序列化，与现有 `tags` 处理方式一致。
-
 ---
 
-## 9. 失败与降级矩阵
+## 15. 已知限制
 
-| 场景 | 表现 | 处理 |
-| --- | --- | --- |
-| 某 RSS 404/超时 | 该源无数据 | 记录 `errors`，其余源继续 |
-| robots 5xx | 禁止抓取该站 HTML | 跳过 HTML 源，RSS 不受影响 |
-| 搜索引擎限流 | 429 | 指数退避 2 次后放弃该源 |
-| 标题近似但实为不同事件 | 误合并 | 阈值 0.82 + 要求长度相近（±40%），降低误判 |
-| AI 不可用 | 无摘要/可信度 | 规则排序 + `aiChecked=false`，前端标注 |
-| 数据库唯一冲突 | `createMany` 报错 | 按 id 先去重后再插入 |
-
----
-
-## 10. 实施步骤
-
-1. 新增 `src/server/net.ts`：限频、并发、重试、robots（含 24h 缓存）。
-2. 新增 `src/server/dedupe.ts`：URL 规范化、标题指纹、近似判重、合并。
-3. 重写 `src/server/sources.ts`：统一适配器注册表（api / rss / search / html），带层级权重；`collectAll` 返回合并后的 Item。
-4. 更新 Prisma 模型并迁移；同步 `types.ts`、`store.ts`。
-5. 升级 `ai.ts`：热点输出增加 `credibility`，输入增加来源证据。
-6. 升级 `scheduler.ts`：可信度门槛、交叉源加分、降级排序使用层级权重。
-7. 前端 `Feed.tsx` 展示可信度与来源数；邮件模板同步。
-8. 校验：typecheck / lint / build / 真实抓取一轮。
-
----
-
-## 11. MCP 调研结论与引用（2026-11-19）
-
-| 结论 | 来源 |
-| --- | --- |
-| 抓取前应先读 robots.txt；限频建议同域 ≤ 1 req/s（大体量站点 2-3s 更稳）；429 指数退避；使用真实 UA | [Web Scraping Without Getting Blocked](https://zackproser.com/blog/web-scraping-without-getting-blocked) |
-| robots.txt 应按 RFC 9309 解析：最长匹配优先、平局允许 Allow、4xx 允许、5xx/网络失败视为全禁、缓存 24h；Crawl-delay 作为礼貌延迟单独执行 | [ScrapingBee · Web Scraping Best Practices 2026](https://www.scrapingbee.com/blog/web-scraping-best-practices/) |
-| 静态页优先 `fetch` + Cheerio；解析要防御式、逐条校验、失败可见 | [Context.dev · Web Scraping with Node.js 2026](https://www.context.dev/blog/web-scraping-with-node) |
-| Cheerio 最新 API：`cheerio.load()` / `$.extract()`，`href` 可基于文档 URL 解析为绝对地址 | Context7 `/cheeriojs/cheerio`（v1.2.0） |
-| Google News RSS 搜索格式：`https://news.google.com/rss/search?q=<q>&hl=zh-CN&gl=CN&ceid=CN:zh-Hans`，支持 `when:1d`、`site:`、精确短语，单次最多 100 条 | [cloro.dev · Google News RSS](https://cloro.dev/blog/google-news-rss/)、[WP RSS Aggregator 2026](https://www.wprssaggregator.com/google-news-rss-feed/) |
-| Bing News RSS 格式：`https://www.bing.com/news/search?q=<q>&format=rss`（官方问答确认） | [Microsoft Q&A](https://learn.microsoft.com/en-us/answers/questions/2343925/bing-news-search-exploratory-rss-view) |
-| 近似重复检测可用 SimHash 64-bit 指纹 + Hamming 距离；小规模候选可用指纹/相似度直接比较 | [Detecting Near-Duplicates for Web Crawling (WWW 2007)](https://archives.iw3c2.org/www2007/papers/paper215.pdf) |
-
-> 说明：Context7 中 `robots-parser` 仅检索到 PHP 实现（`/vipnytt/robotstxtparser`），无可靠的 Node.js 维护版本，因此本项目自实现约 60 行的 RFC 9309 子集解析器，行为与上表结论一致。
+1. **AI 额度**：OpenRouter 返回 429 时 `aiEnabled=false`，只输出规则分，`aiReason` 为空、`digestAi=false`。
+2. **来源可得性**：Google News、Reddit 等在当前网络不可达；Gitee、知乎、CSDN、GitHub Trending 已评估但不接入（见 3.4）。
+3. **Product Hunt**：条目多为标题 + 链接，信息量不足，通常停留在待确认层。
+4. **接口上限**：`/api/state` 固定 100 条信号、120 条热点，历史数据需直接查库。
+5. **关键词长度**：最长 40 字符，重复添加会被拒绝。
+6. **技能副本**：用户级安装为复制，更新 `skills/hotpulse` 后需重新同步。

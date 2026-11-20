@@ -5,5 +5,7 @@ data/
 dist/
 prisma/*.db
 prisma/*.db-journal
+prisma/*.db.bak-*
 .screenshots/
 .trae-html-share-packages/
+.trae/

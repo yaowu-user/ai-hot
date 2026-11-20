@@ -1,17 +1,39 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Navigate, useLocation } from 'react-router-dom';
+import { Navigate, Link, useLocation } from 'react-router-dom';
+import { Activity, Eye, Search } from 'lucide-react';
 import type { Hotspot, Settings, Signal, StateResponse } from '../shared/types';
 import { api } from './api';
-import { Feed } from './components/Feed';
-import { KeywordPanel } from './components/KeywordPanel';
-import { Radar } from './components/Radar';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Toasts } from './components/Toasts';
 import { Topbar } from './components/Topbar';
+import { AuroraBackground } from './components/fx/AuroraBackground';
+import { KeywordsPage } from './pages/KeywordsPage';
+import { RadarPage } from './pages/RadarPage';
+import { SearchPage } from './pages/SearchPage';
+import { cn } from './utils';
 import type { ToastItem, ToastKind } from './utils';
 
 type Tab = 'signals' | 'hotspots';
+type Page = 'radar' | 'keywords' | 'search';
+
+const navItems = [
+  { id: 'radar', to: '/signals', label: '热点雷达', icon: Activity },
+  { id: 'keywords', to: '/keywords', label: '监控词', icon: Eye },
+  { id: 'search', to: '/search', label: '搜索', icon: Search }
+] as const;
+
+// 固定背景层：低透明度极光 + 网格 + 噪点，只负责氛围
+function BackgroundFX() {
+  return (
+    <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-0 overflow-hidden">
+      <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_18%_-10%,rgba(74,222,128,0.10),transparent_45%),radial-gradient(ellipse_at_92%_4%,rgba(34,211,238,0.07),transparent_42%)]" />
+      <div className="absolute inset-0 opacity-50 [background-image:linear-gradient(to_right,rgba(255,255,255,0.03)_1px,transparent_1px),linear-gradient(to_bottom,rgba(255,255,255,0.03)_1px,transparent_1px)] [background-size:56px_56px] [mask-image:radial-gradient(ellipse_at_50%_0%,black_18%,transparent_78%)]" />
+      <AuroraBackground className="opacity-80" />
+      <div className="noise absolute inset-0" />
+    </div>
+  );
+}
 
 function parseEvent<T>(ev: Event): T {
   return JSON.parse((ev as MessageEvent).data) as T;
@@ -127,6 +149,8 @@ export default function App() {
       setRadarMeta('STANDBY');
       const errors = payload.report?.errors || [];
       if (errors.length) toast('扫描完成，但有告警', errors[0], 'warn');
+      // 同步最新一轮 runs 与新增热点，供顶部新增热点计数使用
+      void load().catch(() => undefined);
     });
 
     es.addEventListener('status', (ev) => {
@@ -135,7 +159,7 @@ export default function App() {
     });
 
     return () => es.close();
-  }, [toast]);
+  }, [toast, load]);
 
   const domains = useMemo(() => {
     const fromSettings = state?.settings.domains || [];
@@ -192,59 +216,106 @@ export default function App() {
 
   const handleAdded = (keyword: StateResponse['keywords'][number]) => {
     setState((prev) => (prev ? { ...prev, keywords: [...prev.keywords, keyword] } : prev));
+    // 回扫产生的新信号/热点可能早于 SSE 到达，主动拉一次完整状态
+    void load().catch(() => undefined);
   };
 
   const handleRemoved = (id: string) => {
     setState((prev) => (prev ? { ...prev, keywords: prev.keywords.filter((k) => k.id !== id) } : prev));
   };
 
+  const handleUpdated = (keyword: StateResponse['keywords'][number]) => {
+    setState((prev) =>
+      prev
+        ? {
+            ...prev,
+            keywords: prev.keywords.map((k) => (k.id === keyword.id ? keyword : k))
+          }
+        : prev
+    );
+    // 改分类会同步迁移已生成内容，重新拉取让雷达页立即生效
+    void load().catch(() => undefined);
+  };
+
   const handleSaved = (settings: Settings) => {
     setState((prev) => (prev ? { ...prev, settings } : prev));
   };
 
-  if (location.pathname !== '/signals' && location.pathname !== '/hotspots') {
+  const validPaths = ['/signals', '/hotspots', '/keywords', '/search'];
+  if (!validPaths.includes(location.pathname)) {
     return <Navigate to="/signals" replace />;
   }
+  const page: Page = location.pathname.startsWith('/keywords')
+    ? 'keywords'
+    : location.pathname.startsWith('/search')
+      ? 'search'
+      : 'radar';
 
   const signals = state?.signals || [];
   const hotspots = state?.hotspots || [];
 
   return (
-    <>
-      <div className="page-grain" aria-hidden="true" />
+    <div className="relative flex h-full flex-col overflow-hidden">
+      <BackgroundFX />
 
       <Topbar
         status={state?.status || null}
         signalTotal={state?.stats.signals ?? 0}
+        hotspots={hotspots}
+        runs={state?.runs || []}
         scanning={scanning}
         onScan={scan}
         onOpenSettings={() => setSettingsOpen(true)}
         onEnableNotifications={enableNotifications}
       />
 
-      <main className="layout">
-        <aside className="col-left">
-          <Radar pulse={pulse} scanning={scanning} meta={radarMeta} />
-          <KeywordPanel
+      <nav
+        aria-label="主导航"
+        className="relative z-10 mx-auto flex w-full max-w-[1280px] shrink-0 items-center gap-1.5 overflow-x-auto px-3 pt-4 lg:px-5"
+      >
+        {navItems.map(({ id, to, label, icon: Icon }) => (
+          <Link
+            key={id}
+            to={to}
+            className={cn(
+              'flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-2 text-[12px] transition-colors duration-150',
+              page === id
+                ? 'bg-accent/10 text-accent shadow-[inset_0_0_0_1px_rgba(74,222,128,0.18)]'
+                : 'text-muted hover:text-ink'
+            )}
+          >
+            <Icon size={13} />
+            {label}
+          </Link>
+        ))}
+      </nav>
+
+      <main className="relative z-10 mx-auto flex min-h-0 w-full max-w-[1280px] flex-1 flex-col overflow-y-auto scroll-thin px-3 pb-4 pt-4 lg:overflow-hidden lg:px-5">
+        {page === 'radar' ? (
+          <RadarPage
+            tab={tab}
+            domain={activeDomain}
+            domains={domains}
+            signals={signals}
+            hotspots={hotspots}
+            onDomainChange={setDomain}
+            onRefresh={refresh}
+          />
+        ) : page === 'keywords' ? (
+          <KeywordsPage
             keywords={state?.keywords || []}
             domains={domains}
+            pulse={pulse}
+            scanning={scanning}
+            radarMeta={radarMeta}
             onAdded={handleAdded}
+            onUpdated={handleUpdated}
             onRemoved={handleRemoved}
             toast={toast}
           />
-        </aside>
-
-        <Feed
-          tab={tab}
-          domain={activeDomain}
-          domains={domains}
-          signals={signals}
-          hotspots={hotspots}
-          signalTotal={signals.length}
-          hotspotTotal={hotspots.length}
-          onDomainChange={setDomain}
-          onRefresh={refresh}
-        />
+        ) : (
+          <SearchPage signals={signals} hotspots={hotspots} />
+        )}
       </main>
 
       <SettingsDialog
@@ -256,6 +327,6 @@ export default function App() {
       />
 
       <Toasts items={toasts} />
-    </>
+    </div>
   );
 }
