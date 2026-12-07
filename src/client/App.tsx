@@ -175,8 +175,14 @@ export default function App() {
     setScanning(true);
     setRadarMeta('SCANNING');
     toast('扫描指令已下发', '正在抓取数据源并聚合热点，请稍候…');
+    let background = false;
     try {
       const data = await api.run('all');
+      if ('started' in data.report && data.report.started) {
+        // 服务端后台执行，结果经 SSE 推送；保持 scanning 状态直到收到 scan 事件
+        background = true;
+        return;
+      }
       const collect = 'collect' in data.report ? data.report.collect : data.report;
       const hotspot = 'collect' in data.report ? data.report.hotspot : null;
       await load();
@@ -190,8 +196,10 @@ export default function App() {
     } catch (err) {
       toast('扫描失败', err instanceof Error ? err.message : '未知错误', 'err');
     } finally {
-      setScanning(false);
-      setRadarMeta('STANDBY');
+      if (!background) {
+        setScanning(false);
+        setRadarMeta('STANDBY');
+      }
     }
   };
 

@@ -140,6 +140,8 @@ export interface RunReport {
   errors: string[];
   skipped?: boolean;
   reason?: string;
+  // 后台异步执行时返回，结果通过 SSE 推送
+  started?: boolean;
 }
 
 export interface SchedulerStatus {

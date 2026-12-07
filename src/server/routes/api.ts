@@ -139,18 +139,24 @@ api.post('/settings', async (req, res) => {
   res.json({ ok: true, settings: publicSettings(saved) });
 });
 
-// 手动触发扫描
-api.post('/run', async (req, res) => {
+// 手动触发扫描（后台执行，避免云端网关超时取消长时间请求；进度通过 SSE 推送）
+api.post('/run', (req, res) => {
   const type = String((req.body || {}).type || 'collect');
-  if (type === 'hotspot') {
-    res.json({ ok: true, report: await scheduler.runHotspots() });
-    return;
-  }
-  if (type === 'all') {
-    res.json({ ok: true, report: await scheduler.runAll() });
-    return;
-  }
-  res.json({ ok: true, report: await scheduler.runCollect() });
+  const task =
+    type === 'hotspot' ? scheduler.runHotspots() : type === 'all' ? scheduler.runAll() : scheduler.runCollect();
+  res.json({
+    ok: true,
+    report: {
+      type: type === 'hotspot' ? 'hotspot' : 'collect',
+      at: new Date().toISOString(),
+      emailSent: false,
+      aiUsed: false,
+      errors: [],
+      started: true
+    }
+  });
+  // 响应后再让任务继续跑；scheduler 内部有 busy 互斥
+  void task.catch(() => undefined);
 });
 
 // 测试邮件通道
